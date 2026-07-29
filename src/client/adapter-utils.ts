@@ -275,6 +275,24 @@ export const checkUniqueFields = async <
   }
 };
 
+// Fetches a document by `_id`, treating a malformed or otherwise invalid ID as
+// a not-found (null) instead of letting the throw propagate. Better Auth
+// derives `_id` values from untrusted input (e.g. `identity.subject` /
+// `identity.sessionId` pulled straight from a JWT), so a stale token left over
+// across a deploy or from another environment can carry an ID that Convex's
+// `db.get` rejects by throwing. Callers expect a missing record, not a crash.
+const safeGetById = async <T extends TableNamesInDataModel<GenericDataModel>>(
+  ctx: GenericQueryCtx<GenericDataModel>,
+  value: GenericId<T>
+) => {
+  try {
+    // eslint-disable-next-line @convex-dev/explicit-table-ids
+    return await ctx.db.get(value);
+  } catch {
+    return null;
+  }
+};
+
 // This handles basic select (stripping out the other fields if there
 // is a select arg).
 export const selectFields = <
@@ -525,8 +543,7 @@ export const paginate = async <
     const doc =
       uniqueWhere.field === "_id"
         ? // Unfortunately this is one place where tests pass in UUIDs as values and convex-test doesn't support them
-          // eslint-disable-next-line @convex-dev/explicit-table-ids
-          await ctx.db.get(uniqueWhere.value as GenericId<T>)
+          await safeGetById(ctx, uniqueWhere.value as GenericId<T>)
         : await ctx.db
             .query(args.model as any)
             .withIndex(index?.indexDescriptor as any, (q) =>
@@ -568,7 +585,13 @@ export const paginate = async <
     // For ids, just use asyncMap + .get()
     if (inWhere.field === "_id") {
       const docs = await asyncMap(inWhere.value as any[], async (value) => {
-        return ctx.db.get(args.model, value as GenericId<T>);
+        // A malformed/stale ID in the list resolves to not-found rather than
+        // throwing and taking down the whole query (see safeGetById).
+        try {
+          return await ctx.db.get(args.model, value as GenericId<T>);
+        } catch {
+          return null;
+        }
       });
       const filteredDocs = docs
         .flatMap((doc) => (doc ? [doc] : []))
